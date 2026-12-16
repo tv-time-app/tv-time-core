@@ -1,0 +1,266 @@
+//! A worker owns a peer connection until a piece is committed. Network work
+//! stays in this future, so dropping it closes sockets and cancels discovery.
+use crate::{
+    Hash, Job, Meta, Options, Progress, Result, Source, dht, discovery, meta, storage, wire,
+};
+use futures::{
+    StreamExt,
+    stream::{self, FuturesUnordered},
+};
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{Instant, timeout},
+};
+
+fn peer_id() -> Hash {
+    let mut id = rand::random::<Hash>();
+    id[..8].copy_from_slice(b"-TT0100-");
+    id
+}
+async fn discover(
+    hash: Hash,
+    id: Hash,
+    trackers: &[String],
+    private: bool,
+    left: u64,
+    port: u16,
+) -> Vec<SocketAddr> {
+    let tracker = discovery::announce(trackers, hash, id, port, left, 0);
+    let public = async {
+        if private {
+            Vec::new()
+        } else {
+            dht::lookup(hash).await
+        }
+    };
+    tokio::pin!(tracker, public);
+    tokio::select! {
+        result=&mut tracker=>{
+            let v=result.unwrap_or_default();
+            if v.is_empty(){public.await}else{v}
+        }
+        v=&mut public=>if v.is_empty(){tracker.await.unwrap_or_default()}else{v}
+    }
+}
+/// Resolve raw metainfo or fetch it over the peer extension protocol.
+/// A private source never falls back to public DHT discovery.
+pub async fn resolve(source: Source) -> Result<(Meta, Vec<SocketAddr>)> {
+    let private = matches!(source, Source::PrivateMagnet(_) | Source::PrivateTorrent(_));
+    let uri = match source {
+        Source::Torrent(raw) | Source::PrivateTorrent(raw) => {
+            let mut m = meta::parse(&raw)?;
+            m.private |= private;
+            return Ok((m, vec![]));
+        }
+        Source::Magnet(uri) | Source::PrivateMagnet(uri) => uri,
+    };
+    let m = meta::magnet(&uri)?;
+    let id = peer_id();
+    let mut peers: Vec<_> = m
+        .peers
+        .into_iter()
+        .filter(|a| dht::public_peer(*a))
+        .collect();
+    if peers.is_empty() {
+        peers = discover(m.hash, id, &m.trackers, private, 1, 6881).await;
+    }
+    let mut requests = stream::iter(peers.iter().copied().take(40))
+        .map(|addr| async move {
+            wire::Peer::connect(addr, m.hash, id)
+                .await?
+                .metadata()
+                .await
+        })
+        .buffer_unordered(6);
+    while let Some(result) = requests.next().await {
+        let Ok(info) = result else { continue };
+        if let Ok(mut parsed) = meta::from_info(&info, m.hash, m.trackers.clone()) {
+            parsed.private |= private;
+            drop(requests);
+            return Ok((parsed, peers));
+        }
+    }
+    Err("No reachable peer supplied valid metadata. Try another source.".into())
+}
+
+async fn fetch(
+    mut peer: Option<wire::Peer>,
+    addr: SocketAddr,
+    job: Arc<Job>,
+    index: u32,
+    id: Hash,
+    cap: u64,
+) -> (u32, SocketAddr, Result<(wire::Peer, bool)>) {
+    let result = async {
+        let mut peer = match peer.take() {
+            Some(p) => p,
+            None => wire::Peer::connect(addr, job.meta.hash, id).await?,
+        };
+        peer.ready().await?;
+        if peer.has_piece(index) == Some(false) {
+            return Ok((peer, false));
+        }
+        let m = &job.meta;
+        let len =
+            (m.total - u64::from(index) * u64::from(m.piece_length)).min(u64::from(m.piece_length));
+        let bytes = peer.piece(index, len as u32, cap).await?;
+        let guard = crate::queue::writer_guard();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            storage::write_piece(&job.root, &job.meta, index, &bytes, &job.selected)
+        })
+        .await
+        .map_err(|_| "Storage task interrupted")??;
+        Ok((peer, true))
+    }
+    .await;
+    (index, addr, result)
+}
+pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) -> Result<()> {
+    if job.meta.piece_length == 0
+        || job.total == 0
+        || job.meta.pieces.len() as u64 != job.meta.total.div_ceil(job.meta.piece_length as u64)
+    {
+        return Err("Invalid download layout".into());
+    }
+    let id = peer_id();
+    let job = Arc::new(job);
+    let m = &job.meta;
+    let check = job.clone();
+    let signal = progress.clone();
+    let (mut missing, mut done) = tokio::task::spawn_blocking(move || {
+        let mut missing = VecDeque::new();
+        let mut done = 0;
+        for i in 0..check.meta.pieces.len() as u32 {
+            if signal.is_closed() {
+                break;
+            }
+            let count = storage::wanted(&check.meta, i, &check.selected);
+            if count == 0 {
+                continue;
+            }
+            if storage::verified(&check.root, &check.meta, i, &check.selected) {
+                done += count
+            } else {
+                missing.push_back(i)
+            }
+        }
+        (missing, done)
+    })
+    .await
+    .map_err(|_| "Verification interrupted")?;
+    progress.send_modify(|s| s.done = done);
+    let mut ready: VecDeque<_> = job.peers.iter().map(|a| (*a, None)).collect();
+    let mut pending = FuturesUnordered::new();
+    let mut rounds = 0;
+    let mut last_error =
+        String::from("No peers available. Resume to retry or choose another source.");
+    let mut meter = (Instant::now(), done, 0);
+    let parallel = if options.download_bps > 0 {
+        1
+    } else {
+        (64 * 1024 * 1024 / m.piece_length).clamp(1, 8) as usize
+    };
+    while !missing.is_empty() || !pending.is_empty() {
+        if ready.is_empty() && pending.is_empty() {
+            if rounds >= 3 {
+                return Err(last_error);
+            }
+            if rounds > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await
+            }
+            let peers = discover(
+                m.hash,
+                id,
+                &m.trackers,
+                m.private,
+                m.total.saturating_sub(done),
+                6881,
+            )
+            .await;
+            ready.extend(peers.into_iter().take(64).map(|a| (a, None)));
+            rounds += 1;
+        }
+        while pending.len() < parallel && !ready.is_empty() && !missing.is_empty() {
+            let (addr, peer) = ready.pop_front().unwrap();
+            let Some(pos) = missing.iter().position(|i| {
+                peer.as_ref().and_then(|p: &wire::Peer| p.has_piece(*i)) != Some(false)
+            }) else {
+                continue;
+            };
+            let i = missing.remove(pos).unwrap();
+            pending.push(fetch(peer, addr, job.clone(), i, id, options.download_bps));
+        }
+        let Some((index, addr, result)) = pending.next().await else {
+            continue;
+        };
+        match result {
+            Ok((peer, false)) => {
+                missing.push_back(index);
+                ready.push_back((addr, Some(peer)));
+            }
+            Ok((peer, true)) => {
+                done += storage::wanted(m, index, &job.selected);
+                rounds = 0;
+                let elapsed = meter.0.elapsed().as_secs_f64();
+                if elapsed >= 0.35 {
+                    meter = (
+                        Instant::now(),
+                        done,
+                        ((done - meter.1) as f64 / elapsed) as u64,
+                    )
+                }
+                progress.send_modify(|s| {
+                    s.done = done;
+                    s.speed = meter.2
+                });
+                ready.push_front((addr, Some(peer)));
+            }
+            Err(e) => {
+                last_error = e;
+                missing.push_back(index);
+            }
+        }
+    }
+    if done != job.total {
+        return Err("Incomplete file selection".into());
+    }
+    progress.send_modify(|s| {
+        s.speed = 0;
+        s.verified = true
+    });
+    if options.seed && done == m.total {
+        let local = m.private
+            && m.trackers.iter().all(|t| {
+                url::Url::parse(t).ok().is_some_and(|u| {
+                    matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                })
+            });
+        let listener = TcpListener::bind(if local { "127.0.0.1:0" } else { "0.0.0.0:0" })
+            .await
+            .map_err(|_| "Unable to open seeding port")?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| "No local address")?
+            .port();
+        let meta = Arc::new(m.clone());
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        loop {
+            tokio::select! {
+                _=interval.tick()=>{
+                    let uploaded=progress.borrow().uploaded;
+                    let _=discovery::announce(&m.trackers,m.hash,id,port,0,uploaded).await;
+                }
+                accepted=listener.accept()=>{
+                    let (stream,_)=accepted.map_err(|_|"Seed listener closed")?;
+                    if let Ok(Ok(bytes))=timeout(Duration::from_secs(900),wire::seed(stream,meta.clone(),job.root.clone(),id,options.upload_bps)).await{
+                        progress.send_modify(|s|s.uploaded+=bytes);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
