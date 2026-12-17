@@ -1,4 +1,4 @@
-//! BitTorrent v1 TCP framing (BEP 3), extension negotiation (BEP 10), and
+//! BitTorrent framing over TCP or uTP (BEP 3 and 29), extension negotiation (BEP 10), and
 //! exchange of raw info dictionaries (BEP 9). A connection has one reader.
 //! Drop the connection if an exchange times out or is cancelled mid-frame.
 
@@ -7,7 +7,7 @@ use bendy::decoding::Decoder;
 use sha1::{Digest, Sha1};
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -32,7 +32,10 @@ fn handshake(hash: Hash, id: Hash) -> [u8; 68] {
     msg
 }
 
-async fn identify(stream: &mut TcpStream, hash: Hash, id: Hash) -> Result<bool> {
+trait Transport: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Transport for T {}
+
+async fn identify(stream: &mut impl Transport, hash: Hash, id: Hash) -> Result<bool> {
     let mut msg = [0; 68];
     timeout(CONNECT, stream.read_exact(&mut msg))
         .await
@@ -44,14 +47,14 @@ async fn identify(stream: &mut TcpStream, hash: Hash, id: Hash) -> Result<bool> 
     Ok(msg[25] & 0x10 != 0)
 }
 
-async fn write(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
+async fn write(stream: &mut impl Transport, data: &[u8]) -> Result<()> {
     timeout(STALL, stream.write_all(data))
         .await
         .map_err(|_| "Peer write timed out")?
         .map_err(|e| format!("Peer write failed ({e})"))
 }
 
-async fn send(stream: &mut TcpStream, header: &[u8], data: &[u8]) -> Result<()> {
+async fn send(stream: &mut impl Transport, header: &[u8], data: &[u8]) -> Result<()> {
     let len = header.len() + data.len();
     if len > MAX_FRAME {
         return Err("Peer message too large".into());
@@ -65,7 +68,7 @@ async fn send(stream: &mut TcpStream, header: &[u8], data: &[u8]) -> Result<()> 
 
 // Read the full frame under one deadline. A keepalive has an empty payload,
 // while EOF is distinct and ends a seeding session normally.
-async fn receive(stream: &mut TcpStream, deadline: Instant) -> Result<Option<Vec<u8>>> {
+async fn receive(stream: &mut impl Transport, deadline: Instant) -> Result<Option<Vec<u8>>> {
     if Instant::now() >= deadline {
         return Err("Peer stalled".into());
     }
@@ -96,7 +99,7 @@ async fn receive(stream: &mut TcpStream, deadline: Instant) -> Result<Option<Vec
     .map_err(|_| "Peer stalled")?
 }
 
-async fn advertise(stream: &mut TcpStream, size: Option<usize>) -> Result<()> {
+async fn advertise(stream: &mut impl Transport, size: Option<usize>) -> Result<()> {
     let mut header = format!("d1:md11:ut_metadatai{UT_METADATA}ee");
     if let Some(n) = size {
         header.push_str(&format!("13:metadata_sizei{n}e"));
@@ -175,7 +178,7 @@ async fn pace(start: Instant, bytes: u64, limit: u64) {
 }
 
 pub struct Peer {
-    stream: TcpStream,
+    stream: Box<dyn Transport>,
     hash: Hash,
     extensions: bool,
     remote: Extension,
@@ -188,11 +191,24 @@ pub struct Peer {
 
 impl Peer {
     pub async fn connect(addr: SocketAddr, hash: Hash, id: Hash) -> Result<Self> {
-        let mut stream = timeout(CONNECT, TcpStream::connect(addr))
+        let stream = timeout(CONNECT, TcpStream::connect(addr))
             .await
             .map_err(|_| "Peer connection timed out")?
             .map_err(|e| format!("Peer connection failed ({e})"))?;
         let _ = stream.set_nodelay(true);
+        Self::negotiate(Box::new(stream), hash, id).await
+    }
+
+    /// Initiate an outgoing BEP 29 connection to a UDP-capable peer.
+    pub async fn connect_utp(addr: SocketAddr, hash: Hash, id: Hash) -> Result<Self> {
+        let stream = timeout(CONNECT, crate::utp::Stream::connect(addr))
+            .await
+            .map_err(|_| "uTP connection timed out")?
+            .map_err(|e| format!("uTP connection failed ({e})"))?;
+        Self::negotiate(Box::new(stream), hash, id).await
+    }
+
+    async fn negotiate(mut stream: Box<dyn Transport>, hash: Hash, id: Hash) -> Result<Self> {
         write(&mut stream, &handshake(hash, id)).await?;
         let extensions = identify(&mut stream, hash, id).await?;
         if extensions {
@@ -343,10 +359,55 @@ impl Peer {
             completed += 1;
             deadline = Instant::now() + STALL;
         }
-        if Hash::from(Sha1::digest(&buffer)) != self.hash {
+        if Hash::from(Sha1::digest(&buffer)) != self.hash
+            && sha2::Sha256::digest(&buffer)[..20] != self.hash
+        {
             return Err("Metadata info hash mismatch".into());
         }
         Ok(buffer)
+    }
+
+    /// Fetch the complete piece layer in aligned power-of-two batches.
+    /// The caller must verify the assembled layer against the full root
+    /// before accepting any hashes. No branch proofs are needed here.
+    pub async fn piece_layer(
+        &mut self,
+        root: [u8; 32],
+        base: u32,
+        count: u32,
+    ) -> Result<Vec<[u8; 32]>> {
+        if base > 11 || !(2..=MAX_INFO as u32 / 32).contains(&count) {
+            return Err("Invalid requested piece layer".into());
+        }
+        let mut layer = Vec::with_capacity(count as usize);
+        for index in (0..count).step_by(512) {
+            let n = (count - index).min(512);
+            let length = n.max(2).next_power_of_two();
+            let mut req = root.to_vec();
+            for field in [base, index, length, 0] {
+                req.extend(field.to_be_bytes());
+            }
+            send(&mut self.stream, &[21], &req).await?;
+            let deadline = Instant::now() + STALL;
+            loop {
+                let msg = self.next(deadline).await?;
+                if !matches!(msg.first(), Some(22 | 23)) {
+                    continue;
+                }
+                if msg.get(1..49) != Some(&req) {
+                    return Err("Unsolicited piece layer response".into());
+                }
+                if msg[0] == 23 {
+                    return Err("Peer declined piece layer request".into());
+                }
+                if msg.len() != 49 + 32 * length as usize {
+                    return Err("Invalid piece layer response".into());
+                }
+                layer.extend_from_slice(&msg[49..].as_chunks::<32>().0[..n as usize]);
+                break;
+            }
+        }
+        Ok(layer)
     }
 
     fn window(&self) -> usize {
@@ -457,12 +518,14 @@ pub async fn seed(
     let info = &meta.info;
     let offer_info = extensions
         && (1..=MAX_INFO).contains(&info.len())
-        && Hash::from(Sha1::digest(info)) == meta.hash;
+        && (Hash::from(Sha1::digest(info)) == meta.hash
+            || sha2::Sha256::digest(info)[..20] == meta.hash);
     if offer_info {
         advertise(&mut stream, Some(info.len())).await?;
     }
     let mut metadata_id = 0;
     let mut budget = info.len().div_ceil(BLOCK) * 2;
+    let mut hash_budget = count.saturating_mul(2).max(512);
     let mut interested = false;
     let mut cached = None;
     let mut data = Vec::new();
@@ -511,6 +574,32 @@ pub async fn seed(
                 .await?;
                 deadline = Instant::now() + STALL;
             }
+            [21, raw @ ..] if raw.len() == 48 => {
+                let root = raw[..32].try_into().unwrap();
+                let mut fields = raw[32..]
+                    .chunks_exact(4)
+                    .map(|n| u32::from_be_bytes(n.try_into().unwrap()));
+                let [base, index, length, proof] = std::array::from_fn(|_| fields.next().unwrap());
+                if hash_budget == 0 {
+                    return Err("Exceeded hash request budget".into());
+                }
+                if (2..=512).contains(&length)
+                    && length.is_power_of_two()
+                    && index.is_multiple_of(length)
+                    && proof <= 32
+                    && base <= 11
+                    && let Ok(response) =
+                        crate::v2::layer_response(&meta, root, base, index, length, proof)
+                {
+                    hash_budget = hash_budget.saturating_sub(length as usize);
+                    let mut header = vec![22];
+                    header.extend(raw);
+                    send(&mut stream, &header, &response).await?;
+                } else {
+                    hash_budget -= 1;
+                    send(&mut stream, &[23], raw).await?;
+                }
+            }
             [2] if !interested => {
                 interested = true;
                 send(&mut stream, &[1], &[]).await?;
@@ -527,10 +616,7 @@ pub async fn seed(
                     return Err("Unknown piece".into());
                 }
                 let end = offset.checked_add(n).ok_or("Block exceeds piece")?;
-                let size = meta
-                    .total
-                    .saturating_sub(u64::from(index) * u64::from(meta.piece_length))
-                    .min(u64::from(meta.piece_length)) as usize;
+                let size = meta.wire_piece_len(index) as usize;
                 if !(1..=BLOCK).contains(&n) || end > size {
                     return Err("Block exceeds piece".into());
                 }
@@ -538,7 +624,7 @@ pub async fn seed(
                 if cached != Some(index) {
                     let meta = Arc::clone(&meta);
                     let root = root.clone();
-                    // Storage verifies length and SHA-1 on the exact bytes returned.
+                    // Storage checks the length and hashes of the exact data returned.
                     data = tokio::task::spawn_blocking(move || {
                         crate::storage::read_piece(&root, &meta, index)
                     })
@@ -857,6 +943,61 @@ mod tests {
             });
             let mut p = Peer::connect(addr, hash, [1; 20]).await.unwrap();
             assert!(p.piece(0, 3, 0).await.unwrap_err().contains("block"));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_layer_batches_are_aligned_and_padding_is_discarded() {
+        let server = listener().await;
+        let addr = server.local_addr().unwrap();
+        let hash = [9; 20];
+        let task = tokio::spawn(async move {
+            let mut stream = scripted(server, hash).await;
+            for (index, len) in [(0u32, 512u32), (512, 4)] {
+                let mut req = read(&mut stream).await;
+                assert_eq!(req.len(), 49);
+                assert_eq!(req[0], 21);
+                assert_eq!(req[1..33], [42; 32]);
+                assert_eq!(req[33..37], 2u32.to_be_bytes());
+                assert_eq!(req[37..41], index.to_be_bytes());
+                assert_eq!(req[41..45], len.to_be_bytes());
+                assert_eq!(req[45..], [0; 4]);
+                req[0] = 22;
+                let bytes = (index..index + len)
+                    .flat_map(|n| [n as u8; 32])
+                    .collect::<Vec<_>>();
+                send(&mut stream, &req, &bytes).await.unwrap();
+            }
+        });
+        let mut peer = Peer::connect(addr, hash, [1; 20]).await.unwrap();
+        let layers = peer.piece_layer([42; 32], 2, 515).await.unwrap();
+        assert_eq!(layers.len(), 515);
+        assert_eq!(layers[511], [255; 32]);
+        assert_eq!(layers[514], [2; 32]);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_layer_refuses_bad_sizes_and_mismatched_or_rejected_requests() {
+        for (tag, alter, size) in [(22, true, 64), (22, false, 32), (23, false, 0)] {
+            let server = listener().await;
+            let addr = server.local_addr().unwrap();
+            let hash = [9; 20];
+            let task = tokio::spawn(async move {
+                let mut stream = scripted(server, hash).await;
+                let mut req = read(&mut stream).await;
+                assert_eq!(req[0], 21);
+                req[0] = tag;
+                if alter {
+                    req[1] ^= 1;
+                }
+                send(&mut stream, &req, &vec![0; size]).await.unwrap();
+            });
+            let mut peer = Peer::connect(addr, hash, [1; 20]).await.unwrap();
+            assert!(peer.piece_layer([42; 32], 2, u32::MAX).await.is_err());
+            assert!(peer.piece_layer([42; 32], 32, 2).await.is_err());
+            assert!(peer.piece_layer([42; 32], 2, 2).await.is_err());
             task.await.unwrap();
         }
     }

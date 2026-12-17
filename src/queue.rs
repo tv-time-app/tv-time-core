@@ -116,7 +116,7 @@ impl Entry {
             Some(_) if !p.verified => State::Failed("Transfer ended before verification.".into()),
             _ if p.verified
                 && seed
-                && self.job.total == self.job.meta.total
+                && self.job.total == self.job.meta.payload_total()
                 && finished.is_none() =>
             {
                 State::Seeding
@@ -211,7 +211,7 @@ impl Queue {
                 job.state = match serde_json::from_str::<State>(&raw).map_err(error)? {
                     State::Checking | State::Downloading => State::Queued,
                     State::Seeding | State::Completed
-                        if options.seed && job.total == job.meta.total =>
+                        if options.seed && job.total == job.meta.payload_total() =>
                     {
                         State::Queued
                     }
@@ -254,7 +254,7 @@ impl Queue {
         selected.sort_unstable();
         selected.dedup();
         let total = if selected.is_empty() {
-            meta.total
+            meta.payload_total()
         } else {
             selected.iter().try_fold(0_u64, |total, &index| {
                 let file = meta.files.get(index).ok_or("Unknown file in selection.")?;
@@ -263,7 +263,7 @@ impl Queue {
                     .ok_or("File selection is too large.")
             })?
         };
-        if total == 0 || total > meta.total || total > i64::MAX as u64 {
+        if total == 0 || total > meta.payload_total() || total > i64::MAX as u64 {
             return Err("Select one or more non-empty files.".into());
         }
         let root = std::path::absolute(dir)
@@ -416,13 +416,13 @@ impl Queue {
         for (i, e) in self.entries.iter().enumerate() {
             if e.worker.is_some()
                 || (e.job.state == State::Completed
-                    && e.job.total == e.job.meta.total
+                    && e.job.total == e.job.meta.payload_total()
                     && opts.seed
                     && !self.options.seed)
             {
                 let mut p = e.latest();
                 p.speed = 0;
-                p.verified &= !opts.seed || e.job.total != e.job.meta.total;
+                p.verified &= !opts.seed || e.job.total != e.job.meta.payload_total();
                 let state = if p.verified {
                     State::Completed
                 } else {
@@ -525,6 +525,7 @@ mod tests {
 
     fn add(q: &mut Queue, root: &Path, n: u8, selected: Vec<usize>) -> Result<i64> {
         let meta = Meta {
+            v2: None,
             hash: [n; 20],
             name: "Sample".into(),
             total: 5,

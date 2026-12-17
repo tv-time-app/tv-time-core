@@ -50,6 +50,17 @@ fn spans(meta: &Meta, index: u32) -> io::Result<Vec<Span>> {
     let first = meta
         .files
         .partition_point(|f| f.offset.saturating_add(f.length) <= pos);
+    if meta.v2.is_some() {
+        let bytes = meta.payload_piece_len(index) as usize;
+        if bytes == 0 || bytes as u64 > range.end - range.start {
+            return Err(invalid("Invalid v2 piece boundary"));
+        }
+        return Ok(vec![Span {
+            file: first,
+            at: pos - meta.files[first].offset,
+            bytes: 0..bytes,
+        }]);
+    }
     for (i, f) in meta.files.iter().enumerate().skip(first) {
         if pos == range.end {
             break;
@@ -83,13 +94,13 @@ fn spans(meta: &Meta, index: u32) -> io::Result<Vec<Span>> {
 
 /// Count only bytes belonging to the selected files, never boundary overhead.
 pub fn wanted(meta: &Meta, index: u32, selected: &[usize]) -> u64 {
-    if selected.is_empty() {
+    if selected.is_empty() && meta.v2.is_none() {
         return bounds(meta, index).map_or(0, |b| b.end - b.start);
     }
     spans(meta, index).map_or(0, |parts| {
         parts
             .iter()
-            .filter(|s| selected.contains(&s.file))
+            .filter(|s| selected.is_empty() || selected.contains(&s.file))
             .map(|s| s.bytes.len() as u64)
             .sum()
     })
@@ -229,6 +240,32 @@ fn validate(meta: &Meta, parts: &[Span], selected: &[usize]) -> io::Result<()> {
 
 fn check(meta: &Meta, index: u32, data: &[u8]) -> io::Result<()> {
     let b = bounds(meta, index)?;
+    if let Some(layout) = &meta.v2 {
+        if !layout.verify(meta, index, data) {
+            return Err(invalid("Invalid SHA-256 piece or padding"));
+        }
+        if !layout.hybrid {
+            return Ok(());
+        }
+        // A v2 peer sends only file bytes. Reconstruct the zero alignment
+        // gap when checking the same piece against the hybrid v1 digest.
+        if layout.info_hash[..20] == meta.hash {
+            let mut left = (b.end - b.start)
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| invalid("Piece exceeds hybrid layout"))?;
+            let mut digest = Sha1::new().chain_update(data);
+            while left > 0 {
+                let n = left.min(4096);
+                digest.update(&[0; 4096][..n as usize]);
+                left -= n;
+            }
+            return if digest.finalize()[..] == meta.pieces[index as usize] {
+                Ok(())
+            } else {
+                Err(invalid("Invalid hybrid SHA-1"))
+            };
+        }
+    }
     if data.len() as u64 != b.end - b.start || Sha1::digest(data)[..] != meta.pieces[index as usize]
     {
         return Err(invalid("Invalid piece length or SHA-1"));
@@ -317,7 +354,7 @@ fn read(root: &Path, meta: &Meta, index: u32, selection: Option<&[usize]>) -> io
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let mut data = vec![0; parts.last().unwrap().bytes.end];
+    let mut data = vec![0; meta.wire_piece_len(index) as usize];
     for (part, flag) in parts.iter().zip(skipped) {
         let out = &mut data[part.bytes.clone()];
         if flag == 1
@@ -348,6 +385,17 @@ pub fn read_piece(root: &Path, meta: &Meta, index: u32) -> Result<Vec<u8>> {
     read(root, meta, index, None).map_err(|e| e.to_string())
 }
 
+/// Read a verified piece for playback. A selected range must exist on disk,
+/// even if an earlier selection cached the same bytes as boundary padding.
+pub fn read_selected_piece(
+    root: &Path,
+    meta: &Meta,
+    index: u32,
+    selected: &[usize],
+) -> Result<Vec<u8>> {
+    read(root, meta, index, Some(selected)).map_err(|e| e.to_string())
+}
+
 pub fn verified(root: &Path, meta: &Meta, index: u32, selected: &[usize]) -> bool {
     read(root, meta, index, Some(selected)).is_ok()
 }
@@ -373,6 +421,7 @@ mod tests {
             })
             .collect();
         Meta {
+            v2: None,
             name: "test".into(),
             hash: [0; 20],
             info: vec![],

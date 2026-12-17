@@ -10,6 +10,8 @@ pub struct File {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
+    #[serde(default)]
+    pub v2: Option<v2::Layout>,
     pub hash: Hash,
     pub name: String,
     pub files: Vec<File>,
@@ -22,6 +24,8 @@ pub struct Meta {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Magnet {
+    #[serde(default)]
+    pub v2: Option<[u8; 32]>,
     pub hash: Hash,
     pub trackers: Vec<String>,
     pub peers: Vec<SocketAddr>,
@@ -32,6 +36,8 @@ pub mod engine;
 pub mod meta;
 pub mod queue;
 pub mod storage;
+pub mod utp;
+pub mod v2;
 pub mod wire;
 pub use engine::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

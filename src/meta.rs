@@ -1,33 +1,33 @@
-//! BitTorrent v1 metadata. Parse on borrowed slices and hash the exact encoded
+//! BitTorrent v1, v2 and hybrid metadata. Parse on borrowed slices and hash the exact encoded
 //! info dictionary, including fields outside the subset used by the engine.
-use crate::{File, Hash, Magnet, Meta, Result};
+use crate::{File, Hash, Magnet, Meta, Result, v2};
 use bendy::decoding::{Decoder, Error, Object};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use sha1::{Digest, Sha1};
 use std::{net::SocketAddr, path::PathBuf};
 use url::Url;
 
-const MAX_INFO: usize = 8 * 1024 * 1024;
-const MAX_TORRENT: usize = MAX_INFO + 1024 * 1024;
-const MAX_FILES: usize = 10_000;
+pub(crate) const MAX_INFO: usize = 8 * 1024 * 1024;
+const MAX_TORRENT: usize = MAX_INFO + 8 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 10_000;
 const MAX_TOKENS: usize = 512_000;
-const MAX_PATH: usize = 1024;
-const MAX_PIECE: u32 = 32 * 1024 * 1024;
+pub(crate) const MAX_PATH: usize = 1024;
+pub(crate) const MAX_PIECE: u32 = 32 * 1024 * 1024;
 const MAX_TRACKERS: usize = 64;
 const MAX_PEERS: usize = 64;
 const MAX_MAGNET: usize = 64 * 1024;
 
-fn invalid(_: Error) -> String {
+pub(crate) fn invalid(_: Error) -> String {
     "Malformed or noncanonical torrent metadata.".into()
 }
 
-fn decoder(input: &[u8]) -> Decoder<'_> {
+pub(crate) fn decoder(input: &[u8]) -> Decoder<'_> {
     Decoder::new(input).with_max_depth(32)
 }
 
 // Bound tiny nested values and extension fields as well as byte counts.
 // Token iteration does not allocate a tree for attacker-controlled input.
-fn validate(input: &[u8]) -> Result<()> {
+pub(crate) fn validate(input: &[u8]) -> Result<()> {
     for (n, token) in decoder(input).tokens().enumerate() {
         if n >= MAX_TOKENS {
             return Err("Too many torrent metadata entries.".into());
@@ -44,7 +44,7 @@ fn finish(dec: &mut Decoder<'_>) -> Result<()> {
     Ok(())
 }
 
-fn number(value: Object<'_, '_>) -> Result<u64> {
+pub(crate) fn number(value: Object<'_, '_>) -> Result<u64> {
     value
         .try_into_integer()
         .map_err(invalid)?
@@ -54,7 +54,7 @@ fn number(value: Object<'_, '_>) -> Result<u64> {
 
 // File paths are portable relative paths, regardless of the OS doing the
 // parsing. Reject Windows alternate streams, device names and separator aliases.
-fn component(raw: &[u8]) -> Result<&str> {
+pub(crate) fn component(raw: &[u8]) -> Result<&str> {
     if raw.is_empty() || raw.len() > 255 {
         return Err("Empty or oversized torrent filename.".into());
     }
@@ -111,7 +111,7 @@ fn attributes(value: Object<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-fn file_list(value: Object<'_, '_>) -> Result<Vec<File>> {
+fn file_list(value: Object<'_, '_>, padding: &mut Vec<usize>) -> Result<Vec<File>> {
     let mut files = Vec::new();
     let mut list = value.try_into_list().map_err(invalid)?;
     let mut offset = 0u64;
@@ -126,7 +126,15 @@ fn file_list(value: Object<'_, '_>) -> Result<Vec<File>> {
                 b"length" => length = Some(number(value)?),
                 b"path" => path = Some(relative_path(value)?),
                 b"path.utf-8" => utf8 = Some(relative_path(value)?),
-                b"attr" => attributes(value)?,
+                b"attr" => {
+                    let raw = value.try_into_bytes().map_err(invalid)?;
+                    if raw.contains(&b'l') {
+                        return Err("Torrent symlinks are unsupported.".into());
+                    }
+                    if raw.contains(&b'p') {
+                        padding.push(files.len());
+                    }
+                }
                 b"symlink path" => return Err("Torrent symlinks are unsupported.".into()),
                 _ => {}
             }
@@ -143,6 +151,9 @@ fn file_list(value: Object<'_, '_>) -> Result<Vec<File>> {
     if files.is_empty() {
         return Err("Empty torrent file list.".into());
     }
+    Ok(files)
+}
+pub(crate) fn paths_unique(files: &[File]) -> Result<()> {
     // Sort a separate set of paths to retain wire order and catch both
     // duplicate names and file/directory conflicts on case-insensitive disks.
     let mut keys: Vec<_> = files
@@ -153,10 +164,10 @@ fn file_list(value: Object<'_, '_>) -> Result<Vec<File>> {
     if keys.windows(2).any(|pair| pair[1].starts_with(&pair[0])) {
         return Err("Conflicting torrent paths.".into());
     }
-    Ok(files)
+    Ok(())
 }
 
-fn tracker(trackers: &mut Vec<String>, raw: &str) {
+pub(crate) fn tracker(trackers: &mut Vec<String>, raw: &str) {
     if trackers.len() >= MAX_TRACKERS || raw.len() > 2048 || raw.chars().any(char::is_control) {
         return;
     }
@@ -201,6 +212,7 @@ pub fn parse(bytes: &[u8]) -> Result<Meta> {
     let mut dec = decoder(bytes);
     let mut trackers = Vec::new();
     let mut info = None;
+    let mut layers = None;
     {
         let mut fields = dec
             .next_object()
@@ -211,6 +223,7 @@ pub fn parse(bytes: &[u8]) -> Result<Meta> {
         while let Some((key, value)) = fields.next_pair().map_err(invalid)? {
             match key {
                 b"announce" | b"announce-list" => read_trackers(&mut trackers, value, 0)?,
+                b"piece layers" => layers = Some(v2::layers(value)?),
                 b"info" => {
                     info = Some(
                         value
@@ -229,6 +242,7 @@ pub fn parse(bytes: &[u8]) -> Result<Meta> {
         info.ok_or("Missing torrent info dictionary.")?,
         None,
         trackers,
+        layers,
     )
 }
 
@@ -238,10 +252,15 @@ pub fn from_info(info: &[u8], expected: Hash, trackers: Vec<String>) -> Result<M
     for item in trackers.iter().take(MAX_TRACKERS) {
         tracker(&mut checked, item);
     }
-    decode_info(info, Some(expected), checked)
+    decode_info(info, Some(expected), checked, None)
 }
 
-fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Result<Meta> {
+pub(crate) fn decode_info(
+    info: &[u8],
+    expected: Option<Hash>,
+    trackers: Vec<String>,
+    layers: Option<v2::Layers>,
+) -> Result<Meta> {
     if info.len() > MAX_INFO {
         return Err("Torrent info dictionary is too large.".into());
     }
@@ -254,6 +273,7 @@ fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Re
     }
     let mut dec = decoder(info);
     let (mut name, mut utf8, mut length, mut files) = (None, None, None, None);
+    let (mut version, mut tree, mut padding) = (None, None, vec![]);
     let (mut size, mut hashes, mut private) = (None, None, false);
     {
         let mut fields = dec
@@ -265,7 +285,17 @@ fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Re
         while let Some((key, value)) = fields.next_pair().map_err(invalid)? {
             match key {
                 b"length" => length = Some(number(value)?),
-                b"files" => files = Some(file_list(value)?),
+                b"files" => files = Some(file_list(value, &mut padding)?),
+                b"file tree" => {
+                    tree = Some(
+                        value
+                            .try_into_dictionary()
+                            .map_err(invalid)?
+                            .into_raw()
+                            .map_err(invalid)?,
+                    )
+                }
+                b"meta version" => version = Some(number(value)?),
                 b"name" => name = Some(component(value.try_into_bytes().map_err(invalid)?)?),
                 b"name.utf-8" => utf8 = Some(component(value.try_into_bytes().map_err(invalid)?)?),
                 b"attr" => attributes(value)?,
@@ -285,6 +315,85 @@ fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Re
     }
     finish(&mut dec)?;
     let name = utf8.unwrap_or(name.ok_or("Missing torrent name.")?);
+    let piece_length = size
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=MAX_PIECE).contains(n))
+        .ok_or("Invalid torrent piece size.")?;
+    if let Some(v) = version
+        && v != 2
+    {
+        return Err("Unsupported torrent metadata version.".into());
+    }
+    if let Some(layers) = layers {
+        if version == Some(2) {
+            let pending = v2::Tree::new(tree.ok_or("Missing file tree.")?, name, piece_length)?;
+            if length.is_none() && files.is_none() && hashes.is_none() {
+                return pending.build(info, trackers, private, layers, None);
+            }
+            // Validate the complete v1 layout before matching it against v2.
+            let v1 = legacy(
+                Legacy {
+                    hash,
+                    name,
+                    info,
+                    trackers: vec![],
+                    private,
+                    piece_length,
+                },
+                length,
+                files,
+                hashes,
+                &padding,
+            )?;
+            return pending.build(info, trackers, private, layers, Some((v1, padding)));
+        }
+        if !layers.is_empty() {
+            return Err("Unexpected piece layers.".into());
+        }
+    } else if version.is_some() && expected.is_none() {
+        return Err("Missing v2 piece layers.".into());
+    }
+    // BEP 9 sends only info and cannot supply piece layers. A v1 magnet
+    // authenticates the v1 swarm of a hybrid via the exact SHA-1 digest.
+    legacy(
+        Legacy {
+            hash,
+            name,
+            info,
+            trackers,
+            private,
+            piece_length,
+        },
+        length,
+        files,
+        hashes,
+        &[],
+    )
+}
+
+struct Legacy<'a> {
+    hash: Hash,
+    name: &'a str,
+    info: &'a [u8],
+    trackers: Vec<String>,
+    private: bool,
+    piece_length: u32,
+}
+fn legacy(
+    fields: Legacy<'_>,
+    length: Option<u64>,
+    files: Option<Vec<File>>,
+    hashes: Option<&[u8]>,
+    padding: &[usize],
+) -> Result<Meta> {
+    let Legacy {
+        hash,
+        name,
+        info,
+        trackers,
+        private,
+        piece_length,
+    } = fields;
     let files = match (length, files) {
         (Some(length), None) => vec![File {
             path: name.into(),
@@ -302,15 +411,14 @@ fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Re
         }
         _ => return Err("Expected either a single length or a file list.".into()),
     };
+    if padding.is_empty() {
+        paths_unique(&files)?;
+    }
     let total = files
         .last()
         .map(|f| f.offset + f.length)
         .filter(|&v| v > 0)
         .ok_or("No torrent content.")?;
-    let piece_length = size
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=MAX_PIECE).contains(n))
-        .ok_or("Invalid torrent piece size.")?;
     let hashes = hashes.ok_or("Missing BitTorrent v1 piece hashes.")?;
     if !hashes.len().is_multiple_of(20)
         || (hashes.len() / 20) as u64 != total.div_ceil(u64::from(piece_length))
@@ -319,6 +427,7 @@ fn decode_info(info: &[u8], expected: Option<Hash>, trackers: Vec<String>) -> Re
     }
     let pieces = hashes.as_chunks::<20>().0.to_vec();
     Ok(Meta {
+        v2: None,
         hash,
         name: name.into(),
         files,
@@ -343,7 +452,7 @@ fn btih(value: &str) -> Result<Hash> {
         .ok_or_else(|| "Invalid magnet hash.".into())
 }
 
-/// Parse a v1 magnet. Only exact-topic hashes select content, never its name.
+/// Parse a v1, v2 or hybrid magnet. Only exact-topic hashes select content, never its name.
 pub fn magnet(uri: &str) -> Result<Magnet> {
     if uri.len() > MAX_MAGNET || uri.chars().any(char::is_control) {
         return Err("Invalid magnet link.".into());
@@ -353,6 +462,7 @@ pub fn magnet(uri: &str) -> Result<Magnet> {
         return Err("Expected a magnet link.".into());
     }
     let mut hash = None;
+    let mut v2 = None;
     let mut trackers = Vec::new();
     let mut peers = Vec::new();
     for (key, value) in url.query_pairs() {
@@ -366,6 +476,23 @@ pub fn magnet(uri: &str) -> Result<Magnet> {
                     return Err("Conflicting magnet hashes.".into());
                 }
                 hash = Some(id);
+            }
+            "xt" if value
+                .get(..9)
+                .is_some_and(|h| h.eq_ignore_ascii_case("urn:btmh:")) =>
+            {
+                let encoded = value[9..]
+                    .strip_prefix("1220")
+                    .ok_or("Expected a SHA-256 multihash.")?;
+                let full: [u8; 32] = HEXLOWER
+                    .decode(encoded.to_ascii_lowercase().as_bytes())
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or("Invalid SHA-256 magnet hash.")?;
+                if v2.is_some_and(|v| v != full) {
+                    return Err("Conflicting v2 magnet hashes.".into());
+                }
+                v2 = Some(full);
             }
             "tr" => tracker(&mut trackers, &value),
             "x.pe" if peers.len() < MAX_PEERS => {
@@ -382,7 +509,10 @@ pub fn magnet(uri: &str) -> Result<Magnet> {
         }
     }
     Ok(Magnet {
-        hash: hash.ok_or("Missing BitTorrent v1 magnet hash.")?,
+        v2,
+        hash: hash
+            .or_else(|| v2.map(|h| h[..20].try_into().unwrap()))
+            .ok_or("Missing BitTorrent magnet hash.")?,
         trackers,
         peers,
     })

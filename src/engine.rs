@@ -44,6 +44,40 @@ async fn discover(
         v=&mut public=>if v.is_empty(){tracker.await.unwrap_or_default()}else{v}
     }
 }
+// Give TCP a short head start. Never wait for a full TCP timeout
+// before attempting UDP, and cancel the losing connection on success.
+async fn dial(addr: SocketAddr, hash: Hash, id: Hash) -> Result<wire::Peer> {
+    let tcp = wire::Peer::connect(addr, hash, id);
+    let udp = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        wire::Peer::connect_utp(addr, hash, id).await
+    };
+    tokio::pin!(tcp, udp);
+    tokio::select! {
+        state=&mut tcp=>match state{Ok(peer)=>Ok(peer),Err(_)=>udp.await},
+        state=&mut udp=>match state{Ok(peer)=>Ok(peer),Err(_)=>tcp.await}
+    }
+}
+
+async fn peer_meta(addr: SocketAddr, magnet: &crate::Magnet, id: Hash) -> Result<Meta> {
+    let mut peer = dial(addr, magnet.hash, id).await?;
+    let info = peer.metadata().await?;
+    if let Some(full) = magnet.v2 {
+        use sha2::{Digest, Sha256};
+        if Sha256::digest(&info)[..] != full {
+            return Err("Mismatched v2 magnet digest".into());
+        }
+        if full[..20] == magnet.hash {
+            let mut layers = std::collections::BTreeMap::new();
+            for (root, base, count) in crate::v2::required_layers(&info, full)? {
+                layers.insert(root, peer.piece_layer(root, base, count).await?);
+            }
+            return crate::v2::from_layers(&info, full, magnet.trackers.clone(), layers);
+        }
+    }
+    meta::from_info(&info, magnet.hash, magnet.trackers.clone())
+}
+
 /// Resolve raw metainfo or fetch it over the peer extension protocol.
 /// A private source never falls back to public DHT discovery.
 pub async fn resolve(source: Source) -> Result<(Meta, Vec<SocketAddr>)> {
@@ -60,23 +94,18 @@ pub async fn resolve(source: Source) -> Result<(Meta, Vec<SocketAddr>)> {
     let id = peer_id();
     let mut peers: Vec<_> = m
         .peers
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|a| dht::public_peer(*a))
         .collect();
     if peers.is_empty() {
         peers = discover(m.hash, id, &m.trackers, private, 1, 6881).await;
     }
     let mut requests = stream::iter(peers.iter().copied().take(40))
-        .map(|addr| async move {
-            wire::Peer::connect(addr, m.hash, id)
-                .await?
-                .metadata()
-                .await
-        })
+        .map(|addr| peer_meta(addr, &m, id))
         .buffer_unordered(6);
     while let Some(result) = requests.next().await {
-        let Ok(info) = result else { continue };
-        if let Ok(mut parsed) = meta::from_info(&info, m.hash, m.trackers.clone()) {
+        if let Ok(mut parsed) = result {
             parsed.private |= private;
             drop(requests);
             return Ok((parsed, peers));
@@ -96,16 +125,14 @@ async fn fetch(
     let result = async {
         let mut peer = match peer.take() {
             Some(p) => p,
-            None => wire::Peer::connect(addr, job.meta.hash, id).await?,
+            None => dial(addr, job.meta.hash, id).await?,
         };
         peer.ready().await?;
         if peer.has_piece(index) == Some(false) {
             return Ok((peer, false));
         }
         let m = &job.meta;
-        let len =
-            (m.total - u64::from(index) * u64::from(m.piece_length)).min(u64::from(m.piece_length));
-        let bytes = peer.piece(index, len as u32, cap).await?;
+        let bytes = peer.piece(index, m.wire_piece_len(index), cap).await?;
         let guard = crate::queue::writer_guard();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -147,6 +174,30 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
                 missing.push_back(i)
             }
         }
+        // MP4/MOV indexes may live at the end of a file. Fetch both
+        // boundaries of the primary video before the remaining pieces.
+        if let Some((_, file)) = check
+            .meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                f.length > 0 && (check.selected.is_empty() || check.selected.contains(i))
+            })
+            .max_by_key(|(_, f)| f.length)
+        {
+            let size = check.meta.piece_length as u64;
+            let first = (file.offset / size) as u32;
+            let last = ((file.offset + file.length - 1) / size) as u32;
+            missing
+                .make_contiguous()
+                .sort_unstable_by_key(|i| match *i {
+                    x if x == first => (0, x),
+                    x if x == last => (1, x),
+                    x if (first..=last).contains(&x) => (2, x),
+                    x => (3, x),
+                });
+        }
         (missing, done)
     })
     .await
@@ -176,7 +227,7 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
                 id,
                 &m.trackers,
                 m.private,
-                m.total.saturating_sub(done),
+                m.payload_total().saturating_sub(done),
                 6881,
             )
             .await;
@@ -231,7 +282,7 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
         s.speed = 0;
         s.verified = true
     });
-    if options.seed && done == m.total {
+    if options.seed && done == m.payload_total() {
         let local = m.private
             && m.trackers.iter().all(|t| {
                 url::Url::parse(t).ok().is_some_and(|u| {
