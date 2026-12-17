@@ -428,6 +428,17 @@ impl Peer {
         Ok(())
     }
 
+    /// A bitfield can arrive well before the peer unchokes us. Do not let
+    /// such a peer hold the beginning of the playback queue while it waits.
+    pub(crate) async fn unchoked(&mut self) -> Result<()> {
+        self.ready().await?;
+        let deadline = Instant::now() + STALL;
+        while self.choked {
+            self.next(deadline).await?;
+        }
+        Ok(())
+    }
+
     /// Assemble blocks by offset. The engine verifies the returned piece against
     /// the torrent's expected SHA-1 before committing it to disk.
     pub async fn piece(&mut self, index: u32, len: u32, limit: u64) -> Result<Vec<u8>> {
@@ -439,10 +450,7 @@ impl Peer {
         if self.has_piece(index) == Some(false) {
             return Err("Peer lacks this piece".into());
         }
-        let deadline = Instant::now() + STALL;
-        while self.choked {
-            self.next(deadline).await?;
-        }
+        self.unchoked().await?;
         // Keep at most a second of traffic in flight under a low rate cap.
         let window = if limit == 0 {
             WINDOW

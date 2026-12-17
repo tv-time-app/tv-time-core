@@ -152,6 +152,9 @@ async fn round_trip() {
     assert_eq!(peers, [seed_addr]);
     assert_eq!(transfers.recv().await, Some(0), "metadata exchange");
 
+    // A silent first peer must not reserve the first playable piece.
+    // Keep the listener open but never answer its handshake.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = temp.path().join("download");
     let db = temp.path().join("jobs.sqlite");
     let mut queue = Queue::open(&db).unwrap();
@@ -160,12 +163,15 @@ async fn round_trip() {
             "Selection".into(),
             dir.clone(),
             metadata.clone(),
-            peers.clone(),
+            vec![silent.local_addr().unwrap(), seed_addr],
             vec![1],
             "fixture".into(),
         )
         .unwrap();
-    wait(&mut queue, State::Completed).await;
+    timeout(Duration::from_secs(4), wait(&mut queue, State::Completed))
+        .await
+        .expect("silent peer blocked the first playable piece");
+    drop(silent);
     let root = queue.jobs()[0].0.root.clone();
     let output = root.join("set/chosen");
     assert_eq!(fs::read(&output).unwrap(), data[START..END]);

@@ -114,23 +114,26 @@ pub async fn resolve(source: Source) -> Result<(Meta, Vec<SocketAddr>)> {
     Err("No reachable peer supplied valid metadata. Try another source.".into())
 }
 
+// Connecting to a dead peer must never reserve the first video piece.
+// Only assign work after the handshake and initial availability exchange.
+async fn connect(addr: SocketAddr, hash: Hash, id: Hash) -> (SocketAddr, Result<wire::Peer>) {
+    let result = async {
+        let mut peer = dial(addr, hash, id).await?;
+        peer.unchoked().await?;
+        Ok(peer)
+    }
+    .await;
+    (addr, result)
+}
+
 async fn fetch(
-    mut peer: Option<wire::Peer>,
+    mut peer: wire::Peer,
     addr: SocketAddr,
     job: Arc<Job>,
     index: u32,
-    id: Hash,
     cap: u64,
-) -> (u32, SocketAddr, Result<(wire::Peer, bool)>) {
+) -> (u32, SocketAddr, Result<wire::Peer>) {
     let result = async {
-        let mut peer = match peer.take() {
-            Some(p) => p,
-            None => dial(addr, job.meta.hash, id).await?,
-        };
-        peer.ready().await?;
-        if peer.has_piece(index) == Some(false) {
-            return Ok((peer, false));
-        }
         let m = &job.meta;
         let bytes = peer.piece(index, m.wire_piece_len(index), cap).await?;
         let guard = crate::queue::writer_guard();
@@ -140,7 +143,7 @@ async fn fetch(
         })
         .await
         .map_err(|_| "Storage task interrupted")??;
-        Ok((peer, true))
+        Ok(peer)
     }
     .await;
     (index, addr, result)
@@ -203,7 +206,9 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
     .await
     .map_err(|_| "Verification interrupted")?;
     progress.send_modify(|s| s.done = done);
-    let mut ready: VecDeque<_> = job.peers.iter().map(|a| (*a, None)).collect();
+    let mut addresses = VecDeque::from(job.peers.clone());
+    let mut connecting = FuturesUnordered::new();
+    let mut ready: VecDeque<(SocketAddr, wire::Peer)> = VecDeque::new();
     let mut pending = FuturesUnordered::new();
     let mut rounds = 0;
     let mut last_error =
@@ -215,7 +220,7 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
         (64 * 1024 * 1024 / m.piece_length).clamp(1, 8) as usize
     };
     while !missing.is_empty() || !pending.is_empty() {
-        if ready.is_empty() && pending.is_empty() {
+        if ready.is_empty() && pending.is_empty() && connecting.is_empty() && addresses.is_empty() {
             if rounds >= 3 {
                 return Err(last_error);
             }
@@ -231,28 +236,39 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
                 6881,
             )
             .await;
-            ready.extend(peers.into_iter().take(64).map(|a| (a, None)));
+            addresses.extend(peers.into_iter().take(64));
             rounds += 1;
         }
         while pending.len() < parallel && !ready.is_empty() && !missing.is_empty() {
             let (addr, peer) = ready.pop_front().unwrap();
-            let Some(pos) = missing.iter().position(|i| {
-                peer.as_ref().and_then(|p: &wire::Peer| p.has_piece(*i)) != Some(false)
-            }) else {
+            let Some(pos) = missing
+                .iter()
+                .position(|i| peer.has_piece(*i) != Some(false))
+            else {
                 continue;
             };
             let i = missing.remove(pos).unwrap();
-            pending.push(fetch(peer, addr, job.clone(), i, id, options.download_bps));
+            pending.push(fetch(peer, addr, job.clone(), i, options.download_bps));
         }
-        let Some((index, addr, result)) = pending.next().await else {
-            continue;
+        while !missing.is_empty() && connecting.len() + pending.len() < parallel {
+            let Some(addr) = addresses.pop_front() else {
+                break;
+            };
+            connecting.push(connect(addr, m.hash, id));
+        }
+        let (index, addr, result) = tokio::select! {
+            Some((addr, result)) = connecting.next(), if !missing.is_empty() => {
+                match result {
+                    Ok(peer) => ready.push_back((addr, peer)),
+                    Err(e) => last_error = e,
+                }
+                continue;
+            }
+            Some(piece) = pending.next() => piece,
+            else => continue,
         };
         match result {
-            Ok((peer, false)) => {
-                missing.push_back(index);
-                ready.push_back((addr, Some(peer)));
-            }
-            Ok((peer, true)) => {
+            Ok(peer) => {
                 done += storage::wanted(m, index, &job.selected);
                 rounds = 0;
                 let elapsed = meter.0.elapsed().as_secs_f64();
@@ -267,11 +283,12 @@ pub async fn run(job: Job, options: Options, progress: watch::Sender<Progress>) 
                     s.done = done;
                     s.speed = meter.2
                 });
-                ready.push_front((addr, Some(peer)));
+                ready.push_front((addr, peer));
             }
             Err(e) => {
                 last_error = e;
-                missing.push_back(index);
+                // A gap in the playback window takes priority over later data.
+                missing.push_front(index);
             }
         }
     }
